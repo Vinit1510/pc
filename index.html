@@ -1,13 +1,13 @@
 # ==============================================================================
-# REFURBISHED LAPTOP AUDIT & SCORECARD (v2.1)
+# REFURBISHED LAPTOP AUDIT & SCORECARD (v3.0 - Full Text & All Drives Health %)
 # ==============================================================================
 Clear-Host
 $Host.UI.RawUI.WindowTitle = "Laptop Verification Scorecard"
 
 function Write-Banner($text) {
-    Write-Host "`n+--------------------------------------------------------------------------+" -ForegroundColor DarkCyan
-    Write-Host ("|  {0,-70}  |" -f $text) -ForegroundColor Yellow
-    Write-Host "+--------------------------------------------------------------------------+" -ForegroundColor DarkCyan
+    Write-Host "`n================================================================================" -ForegroundColor DarkCyan
+    Write-Host "  $text" -ForegroundColor Yellow
+    Write-Host "================================================================================" -ForegroundColor DarkCyan
 }
 
 function Write-Row($label, $value, $status = "INFO") {
@@ -17,13 +17,14 @@ function Write-Row($label, $value, $status = "INFO") {
         "FAIL" { "Red" }
         default { "Cyan" }
     }
-    $badgeText = if ($status -eq "INFO") { "      " } else { "[$status]" }
     $valStr = [string]$value
-    if ($valStr.Length -gt 38) { $valStr = $valStr.Substring(0, 35) + "..." }
-
-    Write-Host ("  {0,-24} : " -f $label) -NoNewline -ForegroundColor Gray
-    Write-Host ("{0,-38} " -f $valStr) -NoNewline -ForegroundColor White
-    Write-Host $badgeText -ForegroundColor $badgeColor
+    Write-Host ("  {0,-23} : " -f $label) -NoNewline -ForegroundColor Gray
+    if ($status -eq "INFO") {
+        Write-Host $valStr -ForegroundColor White
+    } else {
+        Write-Host "$valStr " -NoNewline -ForegroundColor White
+        Write-Host "[$status]" -ForegroundColor $badgeColor
+    }
 }
 
 # Gather Hardware Data
@@ -34,14 +35,15 @@ $cpu      = Get-CimInstance Win32_Processor | Select-Object -First 1
 $gpu      = Get-CimInstance Win32_VideoController | Select-Object -First 1
 $memArray = Get-CimInstance Win32_PhysicalMemoryArray | Select-Object -First 1
 $ramList  = @(Get-CimInstance Win32_PhysicalMemory)
-$disks    = @(Get-PhysicalDisk)
+$disks    = @(Get-PhysicalDisk | Sort-Object DeviceId)
+$volumes  = @(Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3")
 $os       = Get-CimInstance Win32_OperatingSystem
 $lic      = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" | Select-Object -First 1
 $wifi     = Get-NetAdapter | Where-Object { $_.InterfaceDescription -match "Wi-Fi|Wireless|802.11" } | Select-Object -First 1
 $touch    = Get-PnpDevice -Class HIDClass -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match "touch screen" }
 $isAdmin  = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
-# 1. IDENTITY & ANTI-SPOOF SERIALS
+# 1. IDENTITY, BIOS & SERIAL VERIFICATION
 Write-Banner "1. IDENTITY, BIOS & SERIAL VERIFICATION"
 $serialMatch = ($bios.SerialNumber -eq $bb.SerialNumber) -or ($bb.SerialNumber -match "Default|None|O\.E\.M\.|^$")
 Write-Row "Brand & Model" "$($cs.Manufacturer) $($cs.Model)"
@@ -50,16 +52,16 @@ Write-Row "BIOS Serial Number" "$($bios.SerialNumber)" "PASS"
 Write-Row "Motherboard Serial" "$($bb.SerialNumber)" $(if ($serialMatch) { "INFO" } else { "WARN" })
 Write-Row "BIOS Version & Date" "$($bios.SMBIOSBIOSVersion) ($($bios.ReleaseDate.ToString('yyyy-MM-dd')))"
 
-# 2. CPU, GRAPHICS & DISPLAY
+# 2. PROCESSOR, GRAPHICS & SCREEN
 Write-Banner "2. PROCESSOR, GRAPHICS & SCREEN"
 $coreStatus = if ($cpu.NumberOfCores -ge 6) { "PASS" } elseif ($cpu.NumberOfCores -ge 4) { "WARN" } else { "FAIL" }
 Write-Row "Processor (Hardware)" "$($cpu.Name.Trim())"
 Write-Row "Cores / Threads" "$($cpu.NumberOfCores) Cores / $($cpu.NumberOfLogicalProcessors) Threads" $coreStatus
-Write-Row "Graphics Chip" "$($gpu.Name) ($([math]::Round($gpu.AdapterRAM/1MB,0)) MB Ded.)"
+Write-Row "Graphics Chip" "$($gpu.Name) ($([math]::Round($gpu.AdapterRAM/1MB,0)) MB Dedicated)"
 Write-Row "Current Resolution" "$($gpu.CurrentHorizontalResolution) x $($gpu.CurrentVerticalResolution) @ $($gpu.CurrentRefreshRate)Hz"
 Write-Row "Touchscreen Hardware" $(if ($touch) { "Detected & Active" } else { "Not Detected (Non-Touch)" }) $(if ($touch) { "PASS" } else { "INFO" })
 
-# 3. MEMORY (RAM) & UPGRADEABILITY
+# 3. RAM CONFIGURATION & UPGRADEABILITY
 Write-Banner "3. RAM CONFIGURATION & UPGRADEABILITY"
 $totalRamGB = [math]::Round(($ramList | Measure-Object -Property Capacity -Sum).Sum / 1GB, 1)
 $usedSlots  = $ramList.Count
@@ -68,24 +70,68 @@ $hasDimm    = ($ramList | Where-Object { $_.FormFactor -eq 12 -or $_.DeviceLocat
 $ramStatus  = if ($totalRamGB -ge 16) { "PASS" } elseif ($hasDimm) { "WARN" } else { "FAIL" }
 
 Write-Row "Total Installed RAM" "$totalRamGB GB ($usedSlots of $totalSlots slots used)" $ramStatus
-Write-Row "Slot Type" $(if ($hasDimm) { "Upgradable SODIMM Slot Found" } else { "Likely Soldered / Onboard" }) $(if ($hasDimm) { "PASS" } else { "WARN" })
+Write-Row "Slot Type" $(if ($hasDimm) { "Upgradable SODIMM Slot Detected" } else { "Soldered / Onboard" }) $(if ($hasDimm) { "PASS" } else { "WARN" })
 foreach ($r in $ramList) {
     $cap = [math]::Round($r.Capacity / 1GB, 1)
     $mfg = if ($r.Manufacturer) { $r.Manufacturer.Trim() } else { "Unknown" }
     Write-Row "  -> $($r.DeviceLocator)" "$cap GB @ $($r.ConfiguredClockSpeed) MHz ($mfg)"
 }
 
-# 4. SSD HEALTH & WEAR LEVEL
-Write-Banner "4. SSD / STORAGE HEALTH & HOURS"
-foreach ($d in $disks) {
-    $sizeGB = [math]::Round($d.Size / 1GB, 0)
-    $rel    = Get-StorageReliabilityCounter -PhysicalDisk $d -ErrorAction SilentlyContinue
-    $wear   = if ($null -ne $rel.Wear) { "$($rel.Wear)% Used" } else { "N/A" }
-    $hours  = if ($null -ne $rel.PowerOnHours) { "$($rel.PowerOnHours) hrs" } else { "N/A" }
-    $dStat  = if ($d.HealthStatus -eq "Healthy" -and ($null -eq $rel.Wear -or $rel.Wear -lt 40)) { "PASS" } else { "WARN" }
+# 4. ALL STORAGE DRIVES (SSD / HDD HEALTH % & LIVE SPEED)
+Write-Banner "4. STORAGE HEALTH % (ALL SSD / HDD DRIVES)"
+Write-Row "Physical Drives Found" "$($disks.Count) Drive(s) Installed"
 
-    Write-Row "Drive Model" "$($d.FriendlyName) ($sizeGB GB $($d.BusType))" $dStat
-    Write-Row "  -> Health / Wear / Hrs" "$($d.HealthStatus) | Wear: $wear | Power-On: $hours"
+$idx = 1
+foreach ($d in $disks) {
+    $sizeGB  = [math]::Round($d.Size / 1GB, 1)
+    $typeStr = if ($d.MediaType -and $d.MediaType -ne "Unspecified") { "$($d.MediaType) ($($d.BusType))" } else { "$($d.BusType)" }
+    $rel     = Get-StorageReliabilityCounter -PhysicalDisk $d -ErrorAction SilentlyContinue
+
+    # Calculate Remaining Health % from SMART Wear Level
+    if ($null -ne $rel -and $null -ne $rel.Wear) {
+        $remHealth = [math]::Max(0, 100 - [int]$rel.Wear)
+        $healthStr = "$remHealth% Remaining ($($rel.Wear)% Wear Used)"
+        $hBadge    = if ($remHealth -ge 80 -and $d.HealthStatus -eq "Healthy") { "PASS" } elseif ($remHealth -ge 60) { "WARN" } else { "FAIL" }
+    } else {
+        $healthStr = "$($d.HealthStatus) (Exact % locked by driver)"
+        $hBadge    = if ($d.HealthStatus -eq "Healthy") { "PASS" } else { "FAIL" }
+    }
+
+    $hoursStr = if ($null -ne $rel.PowerOnHours -and $rel.PowerOnHours -gt 0) { "$($rel.PowerOnHours) hrs" } else { "N/A" }
+    $tempStr  = if ($null -ne $rel.Temperature -and $rel.Temperature -gt 0) { "$($rel.Temperature)°C" } else { "N/A" }
+    $errCount = [int]$rel.ReadErrorsUncorrected + [int]$rel.WriteErrorsUncorrected
+
+    Write-Row "Drive #$idx Model" "$($d.FriendlyName)"
+    Write-Row "  -> Type & Capacity" "$typeStr | $sizeGB GB"
+    Write-Row "  -> SSD/Drive Health" "$healthStr" $hBadge
+    Write-Row "  -> Usage & Temp" "Power-On: $hoursStr | Temp: $tempStr | Errors: $errCount"
+    $idx++
+}
+
+# 2-Second Live Primary Drive Speed Benchmark
+$tmpSpeed = "$env:TEMP\ssd_bench.tmp"
+$data     = New-Object byte[] (64MB)
+(New-Object Random).NextBytes($data)
+$swWrite  = [System.Diagnostics.Stopwatch]::StartNew()
+[System.IO.File]::WriteAllBytes($tmpSpeed, $data)
+$swWrite.Stop()
+$writeMBs = [math]::Round(64 / $swWrite.Elapsed.TotalSeconds, 0)
+
+$swRead   = [System.Diagnostics.Stopwatch]::StartNew()
+$null     = [System.IO.File]::ReadAllBytes($tmpSpeed)
+$swRead.Stop()
+$readMBs  = [math]::Round(64 / $swRead.Elapsed.TotalSeconds, 0)
+Remove-Item $tmpSpeed -Force -ErrorAction SilentlyContinue
+
+$spdBadge = if ($readMBs -ge 1200 -and $writeMBs -ge 600) { "PASS" } elseif ($readMBs -ge 350) { "WARN" } else { "FAIL" }
+Write-Row "Live C: Drive Speed" "Read: $readMBs MB/s | Write: $writeMBs MB/s" $spdBadge
+
+# All Partitions / Drive Letters (C:, D:, etc.)
+foreach ($v in $volumes) {
+    $vFree  = [math]::Round($v.FreeSpace / 1GB, 1)
+    $vTotal = [math]::Round($v.Size / 1GB, 1)
+    $vName  = if ($v.VolumeName) { "($($v.VolumeName))" } else { "" }
+    Write-Row "  -> Partition $($v.DeviceID) $vName" "$vFree GB Free of $vTotal GB Total"
 }
 
 # 5. BATTERY HEALTH & CYCLES
@@ -128,7 +174,7 @@ if ($bat) {
     Write-Row "Battery Status" "NO BATTERY DETECTED" "FAIL"
 }
 
-# 6. WINDOWS ACTIVATION & SECURITY
+# 6. WINDOWS LICENSE, TPM & CONNECTIVITY
 Write-Banner "6. WINDOWS LICENSE, TPM & CONNECTIVITY"
 $actStatus = if ($lic.LicenseStatus -eq 1) { "Activated (Genuine)" } else { "Not Activated (Code $($lic.LicenseStatus))" }
 $actBadge  = if ($lic.LicenseStatus -eq 1) { "PASS" } else { "FAIL" }
@@ -152,13 +198,13 @@ Write-Row "Security Chip (TPM)" $tpmReady $tpmBadge
 Write-Row "Wi-Fi Adapter" $(if ($wifi) { $wifi.InterfaceDescription } else { "Not Found" }) $(if ($wifi) { "PASS" } else { "FAIL" })
 
 # INTERACTIVE QUICK-TEST MENU
-Write-Host "`n============================================================================" -ForegroundColor Cyan
+Write-Host "`n================================================================================" -ForegroundColor Cyan
 Write-Host "  QUICK SHOP TESTS (Press a key or Enter to exit):" -ForegroundColor Yellow
 Write-Host "  [1] Open Screen Dead-Pixel & White-Spot Test (Browser)" -ForegroundColor White
 Write-Host "  [2] Open Keyboard & Webcam/Mic Tester (Browser)" -ForegroundColor White
 Write-Host "  [3] Copy Serial ($($bios.SerialNumber)) & Open Warranty Check" -ForegroundColor White
 Write-Host "  [Enter] Exit Cleanly (Leaves Zero Files Behind)" -ForegroundColor Gray
-Write-Host "============================================================================" -ForegroundColor Cyan
+Write-Host "================================================================================" -ForegroundColor Cyan
 
 $choice = Read-Host "Select option [1-3 or Enter]"
 switch ($choice) {
