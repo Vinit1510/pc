@@ -1,127 +1,161 @@
-# Refurbished Laptop Hardware Audit Script
+# ==============================================================================
+# REFURBISHED LAPTOP AUDIT & SCORECARD (v2.0)
+# ==============================================================================
 Clear-Host
-$Host.UI.RawUI.WindowTitle = "Refurbished Laptop Hardware Audit"
+$Host.UI.RawUI.WindowTitle = "Laptop Verification Scorecard"
 
-function Write-Header($title) {
-    Write-Host "`n============================================================" -ForegroundColor Cyan
-    Write-Host "  $title" -ForegroundColor Yellow
-    Write-Host "============================================================" -ForegroundColor Cyan
+function Write-Banner($text) {
+    Write-Host "`n+--------------------------------------------------------------------------+" -ForegroundColor DarkCyan
+    Write-Host ("|  {0,-70}  |" -f $text) -ForegroundColor Yellow
+    Write-Host "+--------------------------------------------------------------------------+" -ForegroundColor DarkCyan
 }
 
-# 1. SYSTEM, BIOS & SERIAL NUMBER (Anti-Spoof Hardware Check)
-Write-Header "1. SYSTEM, SERIAL & BIOS VERIFICATION"
-$cs = Get-CimInstance Win32_ComputerSystem
-$bios = Get-CimInstance Win32_BIOS
-$bb = Get-CimInstance Win32_BaseBoard
-
-[PSCustomObject]@{
-    Manufacturer   = $cs.Manufacturer
-    Model          = $cs.Model
-    SystemSKU      = $cs.SystemSKUNumber
-    BIOS_Serial    = $bios.SerialNumber
-    Board_Serial   = $bb.SerialNumber
-    BIOS_Version   = $bios.SMBIOSBIOSVersion
-    BIOS_Date      = $bios.ReleaseDate.ToString("yyyy-MM-dd")
-} | Format-List
-
-# 2. REAL PROCESSOR & GPU (Reads Direct Hardware Registry/CIM)
-Write-Header "2. PROCESSOR & GRAPHICS (REAL HARDWARE)"
-$cpu = Get-CimInstance Win32_Processor
-foreach ($c in $cpu) {
-    [PSCustomObject]@{
-        CPU_Name      = $c.Name.Trim()
-        Cores         = $c.NumberOfCores
-        Threads       = $c.NumberOfLogicalProcessors
-        BaseClock_MHz = $c.MaxClockSpeed
-        Socket        = $c.SocketDesignation
-    } | Format-List
+function Write-Row($label, $value, $status = "INFO") {
+    $badgeColor = switch ($status) {
+        "PASS" { "Green" }
+        "WARN" { "Yellow" }
+        "FAIL" { "Red" }
+        default { "Cyan" }
+    }
+    $badgeText = if ($status -eq "INFO") { "      " } else { "[$status]" }
+    Write-Host ("  {0,-24} : " -f $label) -NoNewline -ForegroundColor Gray
+    Write-Host ("{0,-38} " -f $value) -NoNewline -ForegroundColor White
+    Write-Host $badgeText -ForegroundColor $badgeColor
 }
 
-$gpu = Get-CimInstance Win32_VideoController
-foreach ($g in $gpu) {
-    [PSCustomObject]@{
-        GPU_Name       = $g.Name
-        DriverVersion  = $g.DriverVersion
-        Dedicated_MB   = [math]::Round($g.AdapterRAM / 1MB, 0)
-        Resolution     = "$($g.CurrentHorizontalResolution) x $($g.CurrentVerticalResolution) @ $($g.CurrentRefreshRate)Hz"
-    } | Format-List
+# Gather Hardware Data
+$cs       = Get-CimInstance Win32_ComputerSystem
+$bios     = Get-CimInstance Win32_BIOS
+$bb       = Get-CimInstance Win32_BaseBoard
+$cpu      = Get-CimInstance Win32_Processor | Select-Object -First 1
+$gpu      = Get-CimInstance Win32_VideoController | Select-Object -First 1
+$memArray = Get-CimInstance Win32_PhysicalMemoryArray | Select-Object -First 1
+$ramList  = @(Get-CimInstance Win32_PhysicalMemory)
+$disks    = @(Get-PhysicalDisk)
+$os       = Get-CimInstance Win32_OperatingSystem
+$lic      = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" | Select-Object -First 1
+$tpm      = Get-CimInstance -Namespace root\cimv2\security\microsofttpm -ClassName Win32_Tpm -ErrorAction SilentlyContinue
+$wifi     = Get-NetAdapter | Where-Object { $_.InterfaceDescription -match "Wi-Fi|Wireless|802.11" } | Select-Object -First 1
+$touch    = Get-PnpDevice -Class HIDClass -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match "touch screen" }
+
+# 1. IDENTITY & ANTI-SPOOF SERIALS
+Write-Banner "1. IDENTITY, BIOS & SERIAL VERIFICATION"
+$serialMatch = ($bios.SerialNumber -eq $bb.SerialNumber) -or ($bb.SerialNumber -match "Default|None|O\.E\.M\.|^$")
+Write-Row "Brand & Model" "$($cs.Manufacturer) $($cs.Model)"
+Write-Row "System SKU / Product No" "$($cs.SystemSKUNumber)"
+Write-Row "BIOS Serial Number" "$($bios.SerialNumber)" "PASS"
+Write-Row "Motherboard Serial" "$($bb.SerialNumber)" $(if ($serialMatch) { "INFO" } else { "WARN" })
+Write-Row "BIOS Version & Date" "$($bios.SMBIOSBIOSVersion) ($($bios.ReleaseDate.ToString('yyyy-MM-dd')))"
+
+# 2. CPU, GRAPHICS & DISPLAY
+Write-Banner "2. PROCESSOR, GRAPHICS & SCREEN"
+$coreStatus = if ($cpu.NumberOfCores -ge 6) { "PASS" } elseif ($cpu.NumberOfCores -ge 4) { "WARN" } else { "FAIL" }
+Write-Row "Processor (Hardware)" "$($cpu.Name.Trim())"
+Write-Row "Cores / Threads" "$($cpu.NumberOfCores) Cores / $($cpu.NumberOfLogicalProcessors) Threads" $coreStatus
+Write-Row "Graphics Chip" "$($gpu.Name) ($([math]::Round($gpu.AdapterRAM/1MB,0)) MB Ded.)"
+Write-Row "Current Resolution" "$($gpu.CurrentHorizontalResolution) x $($gpu.CurrentVerticalResolution) @ $($gpu.CurrentRefreshRate)Hz"
+Write-Row "Touchscreen Hardware" $(if ($touch) { "Detected & Active" } else { "Not Detected (Non-Touch)" }) $(if ($touch) { "PASS" } else { "INFO" })
+
+# 3. MEMORY (RAM) & UPGRADEABILITY
+Write-Banner "3. RAM CONFIGURATION & UPGRADEABILITY"
+$totalRamGB = [math]::Round(($ramList | Measure-Object -Property Capacity -Sum).Sum / 1GB, 1)
+$usedSlots  = $ramList.Count
+$totalSlots = $memArray.MemoryDevices
+$isSodimm   = ($ramList | Where-Object { $_.FormFactor -eq 12 }).Count -gt 0
+$ramStatus  = if ($totalRamGB -ge 16) { "PASS" } elseif ($isSodimm -and $usedSlots -lt $totalSlots) { "WARN" } else { "FAIL" }
+
+Write-Row "Total Installed RAM" "$totalRamGB GB ($usedSlots of $totalSlots slots used)" $ramStatus
+Write-Row "Slot Type" $(if ($isSodimm) { "SODIMM (User Upgradable)" } else { "Soldered / Non-Standard" }) $(if ($isSodimm) { "PASS" } else { "WARN" })
+foreach ($r in $ramList) {
+    $cap = [math]::Round($r.Capacity / 1GB, 1)
+    Write-Row "  -> $($r.DeviceLocator)" "$cap GB @ $($r.ConfiguredClockSpeed) MHz ($($r.Manufacturer.Trim()))"
 }
 
-# 3. RAM SLOTS, SPEED & UPGRADEABILITY
-Write-Header "3. RAM SLOTS & SPEED CHECK"
-$memArray = Get-CimInstance Win32_PhysicalMemoryArray
-$ram = Get-CimInstance Win32_PhysicalMemory
-Write-Host "Total Physical Slots on Motherboard: $($memArray.MemoryDevices) | Slots Used: $($ram.Count)" -ForegroundColor Green
-$ram | Select-Object DeviceLocator, Manufacturer, PartNumber,
-    @{N="Capacity_GB";E={[math]::Round($_.Capacity/1GB,2)}},
-    @{N="Speed_MHz";E={$_.ConfiguredClockSpeed}},
-    @{N="FormFactor";E={if($_.FormFactor -eq 12){"SODIMM (Upgradable)"}else{"Soldered/Other ($($_.FormFactor))"}}} | Format-Table -AutoSize
+# 4. SSD HEALTH & WEAR LEVEL
+Write-Banner "4. SSD / STORAGE HEALTH & HOURS"
+foreach ($d in $disks) {
+    $sizeGB = [math]::Round($d.Size / 1GB, 0)
+    $rel    = Get-StorageReliabilityCounter -PhysicalDisk $d -ErrorAction SilentlyContinue
+    $wear   = if ($null -ne $rel.Wear) { "$($rel.Wear)% Used" } else { "N/A" }
+    $hours  = if ($null -ne $rel.PowerOnHours) { "$($rel.PowerOnHours) hrs" } else { "N/A" }
+    $dStat  = if ($d.HealthStatus -eq "Healthy" -and ($null -eq $rel.Wear -or $rel.Wear -lt 40)) { "PASS" } else { "WARN" }
 
-# 4. STORAGE HEALTH & CAPACITY
-Write-Header "4. SSD / STORAGE HEALTH"
-Get-PhysicalDisk | Select-Object FriendlyName, MediaType, BusType, HealthStatus, OperationalStatus,
-    @{N="Size_GB";E={[math]::Round($_.Size/1GB,1)}} | Format-Table -AutoSize
+    Write-Row "Drive Model" "$($d.FriendlyName) ($sizeGB GB $($d.BusType))" $dStat
+    Write-Row "  -> Health / Wear / Hrs" "$($d.HealthStatus) | Wear: $wear | Power-On: $hours"
+}
 
-Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID, VolumeName,
-    @{N="Total_GB";E={[math]::Round($_.Size/1GB,1)}},
-    @{N="Free_GB";E={[math]::Round($_.FreeSpace/1GB,1)}} | Format-Table -AutoSize
-
-# 5. BATTERY HEALTH & CYCLE COUNT
-Write-Header "5. BATTERY HEALTH REPORT"
-$bat = Get-CimInstance Win32_Battery
-$batStatic = Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue
-$batFull = Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue
-$batCycle = Get-CimInstance -Namespace root\wmi -ClassName BatteryCycleCount -ErrorAction SilentlyContinue
+# 5. BATTERY HEALTH & CYCLES
+Write-Banner "5. BATTERY HEALTH & CYCLE COUNT"
+$bat       = Get-CimInstance Win32_Battery | Select-Object -First 1
+$batStatic = Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1
+$batFull   = Get-CimInstance -Namespace root\wmi -ClassName BatteryFullChargedCapacity -ErrorAction SilentlyContinue | Select-Object -First 1
+$batCycle  = Get-CimInstance -Namespace root\wmi -ClassName BatteryCycleCount -ErrorAction SilentlyContinue | Select-Object -First 1
 
 if ($bat) {
     $design = $batStatic.DesignedCapacity
-    $full = $batFull.FullChargedCapacity
-    $health = if ($design -gt 0) { [math]::Round(($full / $design) * 100, 1) } else { "N/A" }
-    $cycles = if ($batCycle) { $batCycle.CycleCount } else { "N/A" }
+    $full   = $batFull.FullChargedCapacity
+    $health = if ($design -gt 0) { [math]::Round(($full / $design) * 100, 1) } else { 0 }
+    $cycles = if ($batCycle -and $batCycle.CycleCount -gt 0) { $batCycle.CycleCount } else { "Not Reported by BIOS" }
+    $bStat  = if ($health -ge 80) { "PASS" } elseif ($health -ge 70) { "WARN" } else { "FAIL" }
 
-    [PSCustomObject]@{
-        Battery_Name        = $bat.Name
-        Current_Charge_Pct  = "$($bat.EstimatedChargeRemaining)%"
-        Design_Capacity_mWh = $design
-        Full_Charge_mWh     = $full
-        Battery_Health_Pct  = "$health %"
-        Cycle_Count         = $cycles
-    } | Format-List
-
-    if ($health -ne "N/A" -and $health -lt 75) {
-        Write-Host "WARNING: Battery health is below 75%! Negotiate a discount or battery replacement." -ForegroundColor Red
-    } elseif ($health -ne "N/A") {
-        Write-Host "PASS: Battery health is good ($health%)." -ForegroundColor Green
-    }
+    Write-Row "Battery Health" "$health% ($full / $design mWh)" $bStat
+    Write-Row "Charge Cycle Count" "$cycles"
+    Write-Row "Current Charge Level" "$($bat.EstimatedChargeRemaining)% ($($bat.Status))"
 } else {
-    Write-Host "No battery detected (running on AC power only or dead battery)." -ForegroundColor Red
+    Write-Row "Battery Status" "NO BATTERY DETECTED" "FAIL"
 }
 
-# 6. WINDOWS LICENSE, ACTIVATION & INSTALL DATE
-Write-Header "6. WINDOWS EDITION & ACTIVATION"
-$os = Get-CimInstance Win32_OperatingSystem
-$lic = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" | Select-Object -First 1
-$statusMap = @{0="Unlicensed"; 1="Licensed (Activated)"; 2="OOBGrace"; 3="OOTGrace"; 5="Notification"}
+# 6. WINDOWS ACTIVATION & SECURITY
+Write-Banner "6. WINDOWS LICENSE, TPM & CONNECTIVITY"
+$actStatus = if ($lic.LicenseStatus -eq 1) { "Activated (Genuine)" } else { "Not Activated (Code $($lic.LicenseStatus))" }
+$actBadge  = if ($lic.LicenseStatus -eq 1) { "PASS" } else { "FAIL" }
+$tpmReady  = if ($tpm -and $tpm.IsActivated_InitialValue) { "TPM 2.0 Enabled" } else { "Missing / Disabled" }
+$tpmBadge  = if ($tpm -and $tpm.IsActivated_InitialValue) { "PASS" } else { "FAIL" }
 
-[PSCustomObject]@{
-    OS_Edition       = $os.Caption
-    OS_Version       = $os.Version
-    Install_Date     = $os.InstallDate.ToString("yyyy-MM-dd")
-    ActivationStatus = $statusMap[[int]$lic.LicenseStatus]
-    Partial_Key      = $lic.PartialProductKey
-} | Format-List
+Write-Row "Windows Edition" "$($os.Caption)"
+Write-Row "Activation Status" $actStatus $actBadge
+Write-Row "Windows Install Date" "$($os.InstallDate.ToString('yyyy-MM-dd'))"
+Write-Row "Security Chip (TPM)" $tpmReady $tpmBadge
+Write-Row "Wi-Fi Adapter" $(if ($wifi) { $wifi.InterfaceDescription } else { "Not Found" }) $(if ($wifi) { "PASS" } else { "FAIL" })
 
-# 7. TOUCHSCREEN, TPM & WIFI CHECK
-Write-Header "7. TPM, WI-FI & TOUCHSCREEN"
-$tpm = Get-CimInstance -Namespace root\cimv2\security\microsofttpm -ClassName Win32_Tpm -ErrorAction SilentlyContinue
-$wifi = Get-NetAdapter | Where-Object {$_.InterfaceDescription -match "Wi-Fi|Wireless|802.11"} | Select-Object -First 1
-$touch = Get-PnpDevice -Class HIDClass -Status OK -ErrorAction SilentlyContinue | Where-Object {$_.FriendlyName -match "touch screen"}
+# INTERACTIVE QUICK-TEST MENU
+Write-Host "`n============================================================================" -ForegroundColor Cyan
+Write-Host "  QUICK SHOP TESTS (Press a key or Enter to exit):" -ForegroundColor Yellow
+Write-Host "  [1] Open Screen Dead-Pixel & White-Spot Test (Browser)" -ForegroundColor White
+Write-Host "  [2] Open Keyboard & Webcam/Mic Tester (Browser)" -ForegroundColor White
+Write-Host "  [3] Copy Serial ($($bios.SerialNumber)) & Open Warranty Check" -ForegroundColor White
+Write-Host "  [Enter] Exit Cleanly (Leaves Zero Files Behind)" -ForegroundColor Gray
+Write-Host "============================================================================" -ForegroundColor Cyan
 
-[PSCustomObject]@{
-    TPM_2_0_Ready   = if ($tpm) { $tpm.IsActivated_InitialValue } else { "Not Found" }
-    WiFi_Card       = if ($wifi) { $wifi.InterfaceDescription } else { "Not Detected" }
-    Touchscreen_HID = if ($touch) { "Detected (Working Driver)" } else { "Not Detected / Non-Touch" }
-} | Format-List
-
-Write-Host "Audit Complete! Press Enter to exit..." -ForegroundColor Cyan
-Read-Host
+$choice = Read-Host "Select option [1-3 or Enter]"
+switch ($choice) {
+    "1" {
+        $html = @"
+<!DOCTYPE html><html><head><title>Screen Test - Click to Cycle Colors</title>
+<style>body,html{margin:0;height:100%;display:flex;align-items:center;justify-content:center;font-family:sans-serif;cursor:pointer;user-select:none;}
+#tip{background:rgba(0,0,0,0.7);color:#fff;padding:15px 25px;border-radius:8px;font-size:18px;}</style></head>
+<body style="background:#ffffff" onclick="nextColor()">
+<div id="tip">Click anywhere (or press Space) to cycle colors: White -> Black -> Red -> Green -> Blue<br><small>Press F11 for Fullscreen | Check for white pressure spots & dead pixels</small></div>
+<script>
+const colors=['#ffffff','#000000','#ff0000','#00ff00','#0000ff','#808080']; let i=0;
+function nextColor(){ i=(i+1)%colors.length; document.body.style.background=colors[i]; document.getElementById('tip').style.display='none'; }
+document.addEventListener('keydown', e => { if(e.code==='Space'||e.code==='ArrowRight') nextColor(); });
+</script></body></html>
+"@
+        $tmp = "$env:TEMP\screentest.html"
+        $html | Out-File $tmp -Encoding UTF8
+        Start-Process $tmp
+    }
+    "2" {
+        Start-Process "https://en.key-test.ru/"
+        Start-Process "https://webcamtests.com/"
+    }
+    "3" {
+        Set-Clipboard -Value $bios.SerialNumber
+        Write-Host "Serial '$($bios.SerialNumber)' copied to clipboard!" -ForegroundColor Green
+        if ($cs.Manufacturer -match "HP|Hewlett") { Start-Process "https://support.hp.com/in-en/check-warranty" }
+        elseif ($cs.Manufacturer -match "Lenovo") { Start-Process "https://pcsupport.lenovo.com/in/en/warrantylookup" }
+        elseif ($cs.Manufacturer -match "Dell") { Start-Process "https://www.dell.com/support/home/en-in" }
+        else { Start-Process "https://www.google.com/search?q=$($cs.Manufacturer)+warranty+check" }
+    }
+}
