@@ -1,5 +1,5 @@
 # ==============================================================================
-# REFURBISHED LAPTOP AUDIT & SCORECARD (v2.0)
+# REFURBISHED LAPTOP AUDIT & SCORECARD (v2.1)
 # ==============================================================================
 Clear-Host
 $Host.UI.RawUI.WindowTitle = "Laptop Verification Scorecard"
@@ -18,8 +18,11 @@ function Write-Row($label, $value, $status = "INFO") {
         default { "Cyan" }
     }
     $badgeText = if ($status -eq "INFO") { "      " } else { "[$status]" }
+    $valStr = [string]$value
+    if ($valStr.Length -gt 38) { $valStr = $valStr.Substring(0, 35) + "..." }
+
     Write-Host ("  {0,-24} : " -f $label) -NoNewline -ForegroundColor Gray
-    Write-Host ("{0,-38} " -f $value) -NoNewline -ForegroundColor White
+    Write-Host ("{0,-38} " -f $valStr) -NoNewline -ForegroundColor White
     Write-Host $badgeText -ForegroundColor $badgeColor
 }
 
@@ -34,9 +37,9 @@ $ramList  = @(Get-CimInstance Win32_PhysicalMemory)
 $disks    = @(Get-PhysicalDisk)
 $os       = Get-CimInstance Win32_OperatingSystem
 $lic      = Get-CimInstance SoftwareLicensingProduct -Filter "ApplicationID='55c92734-d682-4d71-983e-d6ec3f16059f' AND PartialProductKey IS NOT NULL" | Select-Object -First 1
-$tpm      = Get-CimInstance -Namespace root\cimv2\security\microsofttpm -ClassName Win32_Tpm -ErrorAction SilentlyContinue
 $wifi     = Get-NetAdapter | Where-Object { $_.InterfaceDescription -match "Wi-Fi|Wireless|802.11" } | Select-Object -First 1
 $touch    = Get-PnpDevice -Class HIDClass -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match "touch screen" }
+$isAdmin  = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 # 1. IDENTITY & ANTI-SPOOF SERIALS
 Write-Banner "1. IDENTITY, BIOS & SERIAL VERIFICATION"
@@ -61,14 +64,15 @@ Write-Banner "3. RAM CONFIGURATION & UPGRADEABILITY"
 $totalRamGB = [math]::Round(($ramList | Measure-Object -Property Capacity -Sum).Sum / 1GB, 1)
 $usedSlots  = $ramList.Count
 $totalSlots = $memArray.MemoryDevices
-$isSodimm   = ($ramList | Where-Object { $_.FormFactor -eq 12 }).Count -gt 0
-$ramStatus  = if ($totalRamGB -ge 16) { "PASS" } elseif ($isSodimm -and $usedSlots -lt $totalSlots) { "WARN" } else { "FAIL" }
+$hasDimm    = ($ramList | Where-Object { $_.FormFactor -eq 12 -or $_.DeviceLocator -match "DIMM|SODIMM|Slot" }).Count -gt 0
+$ramStatus  = if ($totalRamGB -ge 16) { "PASS" } elseif ($hasDimm) { "WARN" } else { "FAIL" }
 
 Write-Row "Total Installed RAM" "$totalRamGB GB ($usedSlots of $totalSlots slots used)" $ramStatus
-Write-Row "Slot Type" $(if ($isSodimm) { "SODIMM (User Upgradable)" } else { "Soldered / Non-Standard" }) $(if ($isSodimm) { "PASS" } else { "WARN" })
+Write-Row "Slot Type" $(if ($hasDimm) { "Upgradable SODIMM Slot Found" } else { "Likely Soldered / Onboard" }) $(if ($hasDimm) { "PASS" } else { "WARN" })
 foreach ($r in $ramList) {
     $cap = [math]::Round($r.Capacity / 1GB, 1)
-    Write-Row "  -> $($r.DeviceLocator)" "$cap GB @ $($r.ConfiguredClockSpeed) MHz ($($r.Manufacturer.Trim()))"
+    $mfg = if ($r.Manufacturer) { $r.Manufacturer.Trim() } else { "Unknown" }
+    Write-Row "  -> $($r.DeviceLocator)" "$cap GB @ $($r.ConfiguredClockSpeed) MHz ($mfg)"
 }
 
 # 4. SSD HEALTH & WEAR LEVEL
@@ -94,11 +98,30 @@ $batCycle  = Get-CimInstance -Namespace root\wmi -ClassName BatteryCycleCount -E
 if ($bat) {
     $design = $batStatic.DesignedCapacity
     $full   = $batFull.FullChargedCapacity
-    $health = if ($design -gt 0) { [math]::Round(($full / $design) * 100, 1) } else { 0 }
-    $cycles = if ($batCycle -and $batCycle.CycleCount -gt 0) { $batCycle.CycleCount } else { "Not Reported by BIOS" }
-    $bStat  = if ($health -ge 80) { "PASS" } elseif ($health -ge 70) { "WARN" } else { "FAIL" }
+    $cycles = if ($batCycle -and $batCycle.CycleCount -gt 0) { $batCycle.CycleCount } else { "N/A" }
 
-    Write-Row "Battery Health" "$health% ($full / $design mWh)" $bStat
+    if (-not $design -or $design -le 0) {
+        $xmlPath = "$env:TEMP\bat_audit.xml"
+        powercfg /batteryreport /xml /output $xmlPath | Out-Null
+        if (Test-Path $xmlPath) {
+            [xml]$bXml = Get-Content $xmlPath
+            $bNode  = $bXml.BatteryReport.Batteries.Battery | Select-Object -First 1
+            if ($bNode) {
+                $design = [int]$bNode.DesignCapacity
+                if (-not $full -or $full -le 0) { $full = [int]$bNode.FullChargeCapacity }
+                if ($cycles -eq "N/A" -and $bNode.CycleCount) { $cycles = $bNode.CycleCount }
+            }
+            Remove-Item $xmlPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if ($design -gt 0 -and $full -gt 0) {
+        $health = [math]::Round(($full / $design) * 100, 1)
+        $bStat  = if ($health -ge 80) { "PASS" } elseif ($health -ge 70) { "WARN" } else { "FAIL" }
+        Write-Row "Battery Health" "$health% ($full / $design mWh)" $bStat
+    } else {
+        Write-Row "Full Charge Capacity" "$full mWh (Design Cap. Hidden)" "WARN"
+    }
     Write-Row "Charge Cycle Count" "$cycles"
     Write-Row "Current Charge Level" "$($bat.EstimatedChargeRemaining)% ($($bat.Status))"
 } else {
@@ -109,8 +132,18 @@ if ($bat) {
 Write-Banner "6. WINDOWS LICENSE, TPM & CONNECTIVITY"
 $actStatus = if ($lic.LicenseStatus -eq 1) { "Activated (Genuine)" } else { "Not Activated (Code $($lic.LicenseStatus))" }
 $actBadge  = if ($lic.LicenseStatus -eq 1) { "PASS" } else { "FAIL" }
-$tpmReady  = if ($tpm -and $tpm.IsActivated_InitialValue) { "TPM 2.0 Enabled" } else { "Missing / Disabled" }
-$tpmBadge  = if ($tpm -and $tpm.IsActivated_InitialValue) { "PASS" } else { "FAIL" }
+
+$tpmDev = Get-PnpDevice -Class SecurityDevices -Status OK -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match "Trusted Platform Module|TPM" }
+if ($tpmDev) {
+    $tpmReady = "$($tpmDev.FriendlyName)"
+    $tpmBadge = "PASS"
+} elseif (-not $isAdmin) {
+    $tpmReady = "Needs Admin CMD to verify"
+    $tpmBadge = "WARN"
+} else {
+    $tpmReady = "Missing / Disabled in BIOS"
+    $tpmBadge = "FAIL"
+}
 
 Write-Row "Windows Edition" "$($os.Caption)"
 Write-Row "Activation Status" $actStatus $actBadge
