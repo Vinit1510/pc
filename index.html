@@ -1,5 +1,5 @@
 # ==============================================================================
-# REFURBISHED LAPTOP AUDIT & SCORECARD (v3.0 - Full Text & All Drives Health %)
+# REFURBISHED LAPTOP AUDIT & SCORECARD (v3.1 - Complete Final Edition)
 # ==============================================================================
 Clear-Host
 $Host.UI.RawUI.WindowTitle = "Laptop Verification Scorecard"
@@ -52,10 +52,22 @@ Write-Row "BIOS Serial Number" "$($bios.SerialNumber)" "PASS"
 Write-Row "Motherboard Serial" "$($bb.SerialNumber)" $(if ($serialMatch) { "INFO" } else { "WARN" })
 Write-Row "BIOS Version & Date" "$($bios.SMBIOSBIOSVersion) ($($bios.ReleaseDate.ToString('yyyy-MM-dd')))"
 
-# 2. PROCESSOR, GRAPHICS & SCREEN
-Write-Banner "2. PROCESSOR, GRAPHICS & SCREEN"
+# 2. PROCESSOR (GHz + LIVE BOOST), GRAPHICS & SCREEN
+Write-Banner "2. PROCESSOR (GHz), GRAPHICS & SCREEN"
+$baseGHz = [math]::Round($cpu.MaxClockSpeed / 1000, 2)
+
+# 1-Second Live CPU Boost GHz Check
+$null = Get-Counter '\Processor Information(_Total)\% Processor Performance' -ErrorAction SilentlyContinue
+$end  = (Get-Date).AddMilliseconds(800)
+while ((Get-Date) -lt $end) { $null = [math]::Sqrt(987654321) }
+$perfSample = (Get-Counter '\Processor Information(_Total)\% Processor Performance' -ErrorAction SilentlyContinue).CounterSamples.CookedValue
+$liveGHz    = if ($perfSample -gt 0) { [math]::Round($baseGHz * ($perfSample / 100), 2) } else { [math]::Round($cpu.CurrentClockSpeed / 1000, 2) }
+
 $coreStatus = if ($cpu.NumberOfCores -ge 6) { "PASS" } elseif ($cpu.NumberOfCores -ge 4) { "WARN" } else { "FAIL" }
+$ghzStatus  = if ($liveGHz -ge 2.2) { "PASS" } elseif ($liveGHz -ge 1.3) { "WARN" } else { "FAIL" }
+
 Write-Row "Processor (Hardware)" "$($cpu.Name.Trim())"
+Write-Row "Clock Speed (GHz)" "Base: $baseGHz GHz | Live Load: $liveGHz GHz" $ghzStatus
 Write-Row "Cores / Threads" "$($cpu.NumberOfCores) Cores / $($cpu.NumberOfLogicalProcessors) Threads" $coreStatus
 Write-Row "Graphics Chip" "$($gpu.Name) ($([math]::Round($gpu.AdapterRAM/1MB,0)) MB Dedicated)"
 Write-Row "Current Resolution" "$($gpu.CurrentHorizontalResolution) x $($gpu.CurrentVerticalResolution) @ $($gpu.CurrentRefreshRate)Hz"
@@ -87,7 +99,6 @@ foreach ($d in $disks) {
     $typeStr = if ($d.MediaType -and $d.MediaType -ne "Unspecified") { "$($d.MediaType) ($($d.BusType))" } else { "$($d.BusType)" }
     $rel     = Get-StorageReliabilityCounter -PhysicalDisk $d -ErrorAction SilentlyContinue
 
-    # Calculate Remaining Health % from SMART Wear Level
     if ($null -ne $rel -and $null -ne $rel.Wear) {
         $remHealth = [math]::Max(0, 100 - [int]$rel.Wear)
         $healthStr = "$remHealth% Remaining ($($rel.Wear)% Wear Used)"
@@ -126,7 +137,6 @@ Remove-Item $tmpSpeed -Force -ErrorAction SilentlyContinue
 $spdBadge = if ($readMBs -ge 1200 -and $writeMBs -ge 600) { "PASS" } elseif ($readMBs -ge 350) { "WARN" } else { "FAIL" }
 Write-Row "Live C: Drive Speed" "Read: $readMBs MB/s | Write: $writeMBs MB/s" $spdBadge
 
-# All Partitions / Drive Letters (C:, D:, etc.)
 foreach ($v in $volumes) {
     $vFree  = [math]::Round($v.FreeSpace / 1GB, 1)
     $vTotal = [math]::Round($v.Size / 1GB, 1)
